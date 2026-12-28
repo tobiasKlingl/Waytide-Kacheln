@@ -1,0 +1,164 @@
+# Bringt ein veröffentlichtes Release auf Cloudflare Pages und Oracle.
+#
+# Der Ablauf ruft nur `spiegel_lauf.py`; was geschieht und warum, steht in
+# dessen Kopf. Fremde Aktionen kommen nicht vor, damit niemand über eine
+# davon an die Geheimnisse kommt.
+#
+# Geheimnisse:
+#   je Pages-Projekt eine Umgebung, die heißt wie das Projekt, darin
+#   CLOUDFLARE_API_TOKEN und CLOUDFLARE_ACCOUNT_ID; ein Auftrag sieht so
+#   nur sein eigenes Konto. Für das Projekt des Katalogs gilt dasselbe.
+#   ORACLE_SCHREIBLINK liegt einmal am Repo und steht nur in den zwei
+#   Aufträgen, die ihn brauchen, `oracle` und `katalog_oracle`. Auf deren
+#   Rechnern läuft nie ein fremdes Programm.
+#
+# Welche Projekte es gibt, sagt der Katalog des Release; hier steht keines.
+name: Spiegeln
+run-name: Spiegeln ${{ github.event.release.tag_name || inputs.release }}
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Name (Tag) des Release, das auf die Spiegel soll
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Ein Lauf nach dem anderen, und keiner bricht den laufenden ab. GitHub hält
+# je Gruppe nur einen Wartenden: Die Teile eines Release, die keinen Katalog
+# tragen, warten deshalb anderswo und verdrängen den richtigen nicht.
+concurrency:
+  group: ${{ (github.event_name == 'workflow_dispatch' || contains(github.event.release.assets.*.name, 'katalog.json')) && 'spiegeln' || format('ohne-katalog-{0}', github.event.release.tag_name) }}
+  cancel-in-progress: false
+
+env:
+  RELEASE: ${{ github.event.release.tag_name || inputs.release }}
+  # Nur ein Start von Hand darf auf einen älteren Stand zurück, und nur beim ersten Versuch: Wer Wochen später
+  # einen roten Lauf wiederholt, will das nicht.
+  SPIEGEL_AUCH_AELTER: ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == 1 }}
+  # Von Hand, oder das Ereignis nennt einen Katalog: Dann ist ein Lauf ohne Katalog rot, nicht grün.
+  SPIEGEL_KATALOG_ERWARTET: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.release.assets.*.name, 'katalog.json') }}
+  # So viel verlangt wrangler 4.176.2 (`engines` in seinem Paket).
+  NODE_AB: "22.19.0"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    # Drosselt GitHub, wartet der Lauf gut eine Stunde.
+    timeout-minutes: 90
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - name: Skript holen
+        run: git clone --quiet --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" skript
+      # Schon hier, obwohl erst der nächste Auftrag es braucht: Bis dahin ist nirgends etwas geschrieben.
+      - name: Node wählen
+        run: python3 skript/spiegel_lauf.py node --ab "$NODE_AB"
+      - name: Was zu tun ist
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          plan=$(python3 skript/spiegel_lauf.py plan --release "$RELEASE")
+          echo "$plan"
+          echo "plan=$plan" >> "$GITHUB_OUTPUT"
+
+  pages:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).pages[0] }}
+    strategy:
+      # Ein Projekt, das scheitert, hält die anderen nicht auf.
+      fail-fast: false
+      matrix:
+        projekt: ${{ fromJSON(needs.plan.outputs.plan).pages }}
+    name: pages (${{ matrix.projekt }})
+    runs-on: ubuntu-24.04
+    environment: ${{ matrix.projekt }}
+    timeout-minutes: 240
+    steps:
+      - name: Skript holen
+        run: git clone --quiet --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" skript
+      - name: Node wählen
+        run: python3 skript/spiegel_lauf.py node --ab "$NODE_AB"
+      # Ein eigener Schritt: Beim Einrichten laufen fremde Skripte, und hier gibt es noch kein Geheimnis.
+      - name: wrangler holen
+        run: |
+          node --version
+          npm install --prefix "$RUNNER_TEMP/wrangler" --no-audit --no-fund wrangler@4.176.2
+          echo "$RUNNER_TEMP/wrangler/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Projekt füllen
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: "false"
+          PROJEKT: ${{ matrix.projekt }}
+        run: python3 skript/spiegel_lauf.py pages --release "$RELEASE" --projekt "$PROJEKT"
+
+  oracle:
+    # Erst Pages: Im Bucket überschreibt die neue Kachel die alte. Scheitert Pages, passt er noch zum alten Katalog.
+    needs: [plan, pages]
+    if: ${{ !failure() && !cancelled() && fromJSON(needs.plan.outputs.plan).oracle }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Skript holen
+        run: git clone --quiet --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" skript
+      - name: Kacheln schreiben
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ORACLE_SCHREIBLINK: ${{ secrets.ORACLE_SCHREIBLINK }}
+        run: python3 skript/spiegel_lauf.py oracle --release "$RELEASE"
+
+  # Der Katalog in zwei Aufträgen, jeder auf einem eigenen Rechner: Ein fremdes Programm wie `wrangler` könnte den
+  # Schreib-Link lesen, solange er dort irgendwo steht.
+  katalog_oracle:
+    name: katalog (oracle)
+    needs: [plan, pages, oracle]
+    # Ein übersprungener Auftrag hatte nichts zu tun, ein gescheiterter hält den Katalog auf.
+    if: ${{ !failure() && !cancelled() && fromJSON(needs.plan.outputs.plan).katalog }}
+    runs-on: ubuntu-24.04
+    environment: ${{ fromJSON(needs.plan.outputs.plan).katalog }}
+    timeout-minutes: 120
+    steps:
+      - name: Skript holen
+        run: git clone --quiet --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" skript
+      # Die von Cloudflare nur, damit das Skript sieht, dass sie da sind: Fehlen sie, bekommt auch Oracle den neuen
+      # Katalog nicht.
+      - name: Ablagen prüfen, Katalog bei Oracle auslegen
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ORACLE_SCHREIBLINK: ${{ secrets.ORACLE_SCHREIBLINK }}
+        run: python3 skript/spiegel_lauf.py katalog --release "$RELEASE" --wo oracle
+
+  katalog_pages:
+    name: katalog (pages)
+    needs: [plan, pages, oracle, katalog_oracle]
+    if: ${{ !failure() && !cancelled() && fromJSON(needs.plan.outputs.plan).katalog }}
+    runs-on: ubuntu-24.04
+    environment: ${{ fromJSON(needs.plan.outputs.plan).katalog }}
+    timeout-minutes: 120
+    steps:
+      - name: Skript holen
+        run: git clone --quiet --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" skript
+      - name: Node wählen
+        run: python3 skript/spiegel_lauf.py node --ab "$NODE_AB"
+      - name: wrangler holen
+        run: |
+          node --version
+          npm install --prefix "$RUNNER_TEMP/wrangler" --no-audit --no-fund wrangler@4.176.2
+          echo "$RUNNER_TEMP/wrangler/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Ablagen prüfen, Katalog auf Pages auslegen
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: "false"
+        run: python3 skript/spiegel_lauf.py katalog --release "$RELEASE" --wo pages
